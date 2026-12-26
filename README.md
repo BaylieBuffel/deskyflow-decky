@@ -9,6 +9,9 @@ configure the connection from the Decky panel.
 - **Start on boot** — Deskflow launches when Steam starts (Gaming Mode), shortly after the
   gamescope display becomes usable. The plugin needs no systemd changes and runs entirely as
   your user.
+- **Follows the displays under Hyprland** — the client needs the `extest` package there, which
+  measures the screen only once, so the plugin restarts Deskflow when a display is connected,
+  disconnected or changed. Otherwise the mouse would only reach part of the screen.
 - **Client or server mode** — connect the Deck out to a Deskflow server, or let the Deck accept
   incoming clients.
 - **Server address**, **named config** selection and **extra arguments**, all editable from the

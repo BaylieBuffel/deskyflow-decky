@@ -43,9 +43,13 @@ SESSION_ENV_KEYS = (
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_DESKTOP",
     "XDG_DATA_DIRS",
+    "HYPRLAND_INSTANCE_SIGNATURE",
     "LANG",
     "LC_ALL",
 )
+
+# Turns XTest calls into uinput events (AUR: extest).
+EXTEST_LIBRARY = "/usr/lib/libextest.so"
 
 # Steam/Decky need a moment before the gamescope display is usable.
 AUTOSTART_DELAY = 8
@@ -436,6 +440,49 @@ def _child_env(session: dict) -> dict:
     return env
 
 
+def _hyprland_client_env(session: dict) -> dict:
+    """Extra environment for a native client in a Hyprland session.
+
+    Deskflow's Wayland client needs the RemoteDesktop portal, which Hyprland's
+    portal backend does not implement, so it exits right after starting. Its X11
+    backend injects input through XTest instead, and extest forwards that to
+    uinput, which reaches Wayland windows too. WAYLAND_DISPLAY has to stay set:
+    extest uses it to read the screen size.
+    """
+    if "hyprland" not in session.get("XDG_CURRENT_DESKTOP", "").lower().split(":"):
+        return {}
+    if not session.get("DISPLAY"):
+        return {}
+    if not os.path.isfile(EXTEST_LIBRARY):
+        decky.logger.warning(
+            "%s not found; Deskflow needs the extest package under Hyprland", EXTEST_LIBRARY
+        )
+        return {}
+    return {
+        "XDG_SESSION_TYPE": "x11",
+        "QT_QPA_PLATFORM": "xcb",
+        "LD_PRELOAD": EXTEST_LIBRARY,
+    }
+
+
+def _hyprland_displays(session: dict):
+    """Name, position, size, scale and rotation of every display, or None if unknown."""
+    try:
+        result = subprocess.run(
+            ["hyprctl", "-i", session.get("HYPRLAND_INSTANCE_SIGNATURE") or "0", "monitors", "-j"],
+            env=_child_env(session),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        keys = ("name", "x", "y", "width", "height", "scale", "transform")
+        return sorted([monitor[key] for key in keys] for monitor in json.loads(result.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as err:
+        decky.logger.debug("Could not read the displays: %s", err)
+        return None
+
+
 # ------------------------------------------------------------------- procfs
 def _read_cmdline(pid: int) -> list:
     try:
@@ -765,6 +812,8 @@ class Plugin:
         self._failures = 0
         self._next_attempt = 0.0
         self._waiting_reason = None
+        # A changed display layout, seen once and not acted on yet.
+        self._new_displays = None
 
     # ------------------------------------------------------------- settings
     def _load_settings(self) -> dict:
@@ -924,6 +973,14 @@ class Plugin:
             return {"started": False, "error": self._last_error}
 
         argv = launcher["argv"] + [settings["role"], "--settings", config_path]
+        env = _child_env(session)
+        extest = False
+        if settings["role"] == "client" and launcher["kind"] == "native":
+            hyprland_env = _hyprland_client_env(session)
+            extest = bool(hyprland_env)
+            env.update(hyprland_env)
+        self._new_displays = None
+        displays = _hyprland_displays(session) if extest else None
         log_path = _child_log_path()
         os.makedirs(_runtime_dir(), exist_ok=True)
         _trim_log(log_path)
@@ -945,7 +1002,7 @@ class Plugin:
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     cwd=_user_home(),
-                    env=_child_env(session),
+                    env=env,
                     start_new_session=True,
                 )
         except (OSError, ValueError) as err:
@@ -962,6 +1019,8 @@ class Plugin:
                     "starttime": _proc_starttime(process.pid),
                     "argv": argv,
                     "started_at": time.time(),
+                    "extest": extest,
+                    "displays": displays,
                 },
             )
         except OSError as err:
@@ -1047,7 +1106,9 @@ class Plugin:
 
         if not self._desired:
             return
-        if _recorded_pid(_read_json(_state_path())) is not None:
+        state = _read_json(_state_path())
+        if _recorded_pid(state) is not None:
+            self._follow_displays(state)
             if self._started_at and time.time() - self._started_at > HEALTHY_RUNTIME:
                 self._failures = 0
             return
@@ -1071,6 +1132,41 @@ class Plugin:
         backoff = min(MAX_BACKOFF, 2 ** min(self._failures, 6))
         self._next_attempt = time.time() + backoff
         self._waiting_reason = f"Start failed, retrying in {backoff}s"
+
+    def _follow_displays(self, state: dict) -> None:
+        """Restart Deskflow when the displays are no longer the ones it started with.
+
+        extest reads the screen size once, at the first mouse movement, while
+        Deskflow follows every change. Once they disagree, the mouse only reaches
+        part of the screen, or moves at the wrong speed.
+        """
+        if not state.get("extest"):
+            return
+        session = _session_env()
+        displays = _hyprland_displays(session) if session else None
+        if not displays:
+            return
+        if not state.get("displays"):
+            # They could not be read at the start: compare with these from now on.
+            with self._lock:
+                if _read_json(_state_path()) == state:
+                    _write_json(_state_path(), {**state, "displays": displays})
+            return
+        if displays == state["displays"]:
+            self._new_displays = None
+            return
+        if displays != self._new_displays:
+            # Plugging in a display changes the layout a few times, so wait until
+            # it is the same twice in a row.
+            self._new_displays = displays
+            return
+        with self._lock:
+            # Stop or Restart may have been pressed in the meantime.
+            if not self._desired or _read_json(_state_path()) != state:
+                return
+            decky.logger.info("The displays changed, restarting Deskflow")
+            if self._stop_locked()["stopped"]:
+                self._start_locked()
 
     async def _watchdog(self):
         await asyncio.sleep(AUTOSTART_DELAY)
