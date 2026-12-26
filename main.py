@@ -47,6 +47,9 @@ SESSION_ENV_KEYS = (
     "LC_ALL",
 )
 
+# Turns XTest calls into uinput events (AUR: extest).
+EXTEST_LIBRARY = "/usr/lib/libextest.so"
+
 # Steam/Decky need a moment before the gamescope display is usable.
 AUTOSTART_DELAY = 8
 WATCHDOG_INTERVAL = 4
@@ -434,6 +437,31 @@ def _child_env(session: dict) -> dict:
     }
     env.update({key: value for key, value in session.items() if not key.startswith("_")})
     return env
+
+
+def _hyprland_client_env(session: dict) -> dict:
+    """Extra environment for a native client in a Hyprland session.
+
+    Deskflow's Wayland client needs the RemoteDesktop portal, which Hyprland's
+    portal backend does not implement, so it exits right after starting. Its X11
+    backend injects input through XTest instead, and extest forwards that to
+    uinput, which reaches Wayland windows too. WAYLAND_DISPLAY has to stay set:
+    extest uses it to read the screen size.
+    """
+    if "hyprland" not in session.get("XDG_CURRENT_DESKTOP", "").lower().split(":"):
+        return {}
+    if not session.get("DISPLAY"):
+        return {}
+    if not os.path.isfile(EXTEST_LIBRARY):
+        decky.logger.warning(
+            "%s not found; Deskflow needs the extest package under Hyprland", EXTEST_LIBRARY
+        )
+        return {}
+    return {
+        "XDG_SESSION_TYPE": "x11",
+        "QT_QPA_PLATFORM": "xcb",
+        "LD_PRELOAD": EXTEST_LIBRARY,
+    }
 
 
 # ------------------------------------------------------------------- procfs
@@ -924,6 +952,9 @@ class Plugin:
             return {"started": False, "error": self._last_error}
 
         argv = launcher["argv"] + [settings["role"], "--settings", config_path]
+        env = _child_env(session)
+        if settings["role"] == "client" and launcher["kind"] == "native":
+            env.update(_hyprland_client_env(session))
         log_path = _child_log_path()
         os.makedirs(_runtime_dir(), exist_ok=True)
         _trim_log(log_path)
@@ -945,7 +976,7 @@ class Plugin:
                     stderr=subprocess.STDOUT,
                     stdin=subprocess.DEVNULL,
                     cwd=_user_home(),
-                    env=_child_env(session),
+                    env=env,
                     start_new_session=True,
                 )
         except (OSError, ValueError) as err:
